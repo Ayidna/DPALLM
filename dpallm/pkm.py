@@ -23,10 +23,18 @@ class ProductKeyMemory(nn.Module):
         topk: slots read per token (top-k per half is also topk).
     """
 
-    def __init__(self, d_in: int, d_key: int = 64, n: int = 64, topk: int = 8):
+    def __init__(self, d_in: int, d_key: int = 64, n: int = 64, topk: int = 8,
+                 k_row: int | None = None, k_col: int | None = None):
         super().__init__()
         assert d_key % 2 == 0
         self.d_in, self.d_key, self.n, self.topk = d_in, d_key, n, topk
+        # How many sub-keys each half contributes.  The default k_row = k_col =
+        # topk is what the product-key papers use; lowering k_row bounds the
+        # number of distinct grid rows a token reads, which is what fixes the
+        # count of memory accesses.
+        self.k_row = topk if k_row is None else k_row
+        self.k_col = topk if k_col is None else k_col
+        assert self.k_row * self.k_col >= topk, "not enough candidates for top-k"
         self.n_slots = n * n
         self.query = nn.Linear(d_in, d_key, bias=False)
         self.query_norm = nn.LayerNorm(d_key)
@@ -46,8 +54,8 @@ class ProductKeyMemory(nn.Module):
     def select(self, s1: torch.Tensor, s2: torch.Tensor):
         """Exact top-k over the N slots from the two halves' top-k."""
         k = self.topk
-        v1, i1 = s1.topk(k, dim=-1)
-        v2, i2 = s2.topk(k, dim=-1)
+        v1, i1 = s1.topk(self.k_row, dim=-1)
+        v2, i2 = s2.topk(self.k_col, dim=-1)
         cand = v1.unsqueeze(2) + v2.unsqueeze(1)                # (B, k, k)
         flat_idx = i1.unsqueeze(2) * self.n + i2.unsqueeze(1)   # (B, k, k)
         cand, cand_pos = cand.view(cand.size(0), -1).topk(k, dim=-1)
@@ -84,11 +92,11 @@ class ProductKeyMemory(nn.Module):
         b = blur.reshape(self.d_in, -1)
         return (1.0 - F.cosine_similarity(a, b, dim=-1)).mean()
 
-    def locality_loss_keys(self, window: int = 8):
+    def locality_loss_keys(self, window: int = 8, halves=(0, 1)):
         """1/2 (1 - corr(similarity, inverse distance)) over local windows of
         each half's sub-key ordering.  Only 2n vectors are constrained."""
         total = x_count = 0.0
-        for h in range(2):
+        for h in halves:
             k = F.normalize(self.keys[h], dim=-1)
             start = int(torch.randint(0, max(1, self.n - window), (1,)).item())
             sub = k[start:start + window]
@@ -166,8 +174,13 @@ class ProductKeyMemory(nn.Module):
         distinct_rows = torch.stack([r.unique().numel() for r in rows]
                                     ).float() if False else torch.tensor(
             [float(r.unique().numel()) for r in rows])
+        segs = []
+        for row in idx:
+            v = row.sort().values
+            segs.append(float(1 + (v[1:] - v[:-1] != 1).sum().item()))
         return dict(row_span=float(span_r), col_span=float(span_c),
-                    distinct_rows=float(distinct_rows.mean()))
+                    distinct_rows=float(distinct_rows.mean()),
+                    segments=float(sum(segs) / len(segs)))
 
     def locality_loss_reads(self, x: torch.Tensor) -> torch.Tensor:
         """Penalize the spread of a token's reads on the grid directly, instead
